@@ -6,10 +6,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/viliakov/pvc-resizer/internal/live"
-	"github.com/viliakov/pvc-resizer/internal/plan"
-	"github.com/viliakov/pvc-resizer/internal/target"
-	. "github.com/viliakov/pvc-resizer/internal/testutil"
+	"github.com/stackvista/pvc-resizer/internal/live"
+	"github.com/stackvista/pvc-resizer/internal/plan"
+	"github.com/stackvista/pvc-resizer/internal/target"
+	. "github.com/stackvista/pvc-resizer/internal/testutil"
 )
 
 func tgt(size string, sc *string, modes ...corev1.PersistentVolumeAccessMode) []target.Target {

@@ -22,17 +22,17 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/viliakov/pvc-resizer/internal/app"
-	"github.com/viliakov/pvc-resizer/internal/clock"
-	"github.com/viliakov/pvc-resizer/internal/events"
-	"github.com/viliakov/pvc-resizer/internal/execute"
-	"github.com/viliakov/pvc-resizer/internal/lease"
-	"github.com/viliakov/pvc-resizer/internal/live"
-	"github.com/viliakov/pvc-resizer/internal/plan"
-	"github.com/viliakov/pvc-resizer/internal/state"
-	"github.com/viliakov/pvc-resizer/internal/storageclass"
-	"github.com/viliakov/pvc-resizer/internal/target"
-	. "github.com/viliakov/pvc-resizer/internal/testutil"
+	"github.com/stackvista/pvc-resizer/internal/app"
+	"github.com/stackvista/pvc-resizer/internal/clock"
+	"github.com/stackvista/pvc-resizer/internal/events"
+	"github.com/stackvista/pvc-resizer/internal/execute"
+	"github.com/stackvista/pvc-resizer/internal/lease"
+	"github.com/stackvista/pvc-resizer/internal/live"
+	"github.com/stackvista/pvc-resizer/internal/plan"
+	"github.com/stackvista/pvc-resizer/internal/state"
+	"github.com/stackvista/pvc-resizer/internal/storageclass"
+	"github.com/stackvista/pvc-resizer/internal/target"
+	. "github.com/stackvista/pvc-resizer/internal/testutil"
 )
 
 var t0 = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)

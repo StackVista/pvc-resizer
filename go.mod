@@ -1,4 +1,4 @@
-module github.com/viliakov/pvc-resizer
+module github.com/stackvista/pvc-resizer
 
 go 1.26.11
 

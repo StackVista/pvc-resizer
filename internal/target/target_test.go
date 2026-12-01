@@ -6,8 +6,8 @@ import (
 
 	"k8s.io/client-go/kubernetes/fake"
 
-	"github.com/viliakov/pvc-resizer/internal/target"
-	. "github.com/viliakov/pvc-resizer/internal/testutil"
+	"github.com/stackvista/pvc-resizer/internal/target"
+	. "github.com/stackvista/pvc-resizer/internal/testutil"
 )
 
 func TestLoadIgnoresStaleRevisionAndUnlabelled(t *testing.T) {

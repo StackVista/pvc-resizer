@@ -15,12 +15,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/viliakov/pvc-resizer/internal/events"
-	"github.com/viliakov/pvc-resizer/internal/execute"
-	"github.com/viliakov/pvc-resizer/internal/live"
-	"github.com/viliakov/pvc-resizer/internal/plan"
-	"github.com/viliakov/pvc-resizer/internal/state"
-	"github.com/viliakov/pvc-resizer/internal/target"
+	"github.com/stackvista/pvc-resizer/internal/events"
+	"github.com/stackvista/pvc-resizer/internal/execute"
+	"github.com/stackvista/pvc-resizer/internal/live"
+	"github.com/stackvista/pvc-resizer/internal/plan"
+	"github.com/stackvista/pvc-resizer/internal/state"
+	"github.com/stackvista/pvc-resizer/internal/target"
 )
 
 func newRunID() string {

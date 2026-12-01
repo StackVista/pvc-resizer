@@ -7,8 +7,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/viliakov/pvc-resizer/internal/state"
-	. "github.com/viliakov/pvc-resizer/internal/testutil"
+	"github.com/stackvista/pvc-resizer/internal/state"
+	. "github.com/stackvista/pvc-resizer/internal/testutil"
 )
 
 func TestKeysUsePrefix(t *testing.T) {

@@ -14,7 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/viliakov/pvc-resizer/internal/clock"
+	"github.com/stackvista/pvc-resizer/internal/clock"
 )
 
 type Mode int

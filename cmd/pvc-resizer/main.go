@@ -16,13 +16,13 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
-	"github.com/viliakov/pvc-resizer/internal/app"
-	"github.com/viliakov/pvc-resizer/internal/clock"
-	"github.com/viliakov/pvc-resizer/internal/events"
-	"github.com/viliakov/pvc-resizer/internal/execute"
-	"github.com/viliakov/pvc-resizer/internal/plan"
-	"github.com/viliakov/pvc-resizer/internal/storageclass"
-	"github.com/viliakov/pvc-resizer/internal/target"
+	"github.com/stackvista/pvc-resizer/internal/app"
+	"github.com/stackvista/pvc-resizer/internal/clock"
+	"github.com/stackvista/pvc-resizer/internal/events"
+	"github.com/stackvista/pvc-resizer/internal/execute"
+	"github.com/stackvista/pvc-resizer/internal/plan"
+	"github.com/stackvista/pvc-resizer/internal/storageclass"
+	"github.com/stackvista/pvc-resizer/internal/target"
 )
 
 var version = "dev"

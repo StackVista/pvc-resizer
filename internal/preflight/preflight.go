@@ -7,11 +7,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/viliakov/pvc-resizer/internal/execute"
-	"github.com/viliakov/pvc-resizer/internal/live"
-	"github.com/viliakov/pvc-resizer/internal/plan"
-	"github.com/viliakov/pvc-resizer/internal/storageclass"
-	"github.com/viliakov/pvc-resizer/internal/target"
+	"github.com/stackvista/pvc-resizer/internal/execute"
+	"github.com/stackvista/pvc-resizer/internal/live"
+	"github.com/stackvista/pvc-resizer/internal/plan"
+	"github.com/stackvista/pvc-resizer/internal/storageclass"
+	"github.com/stackvista/pvc-resizer/internal/target"
 )
 
 const (

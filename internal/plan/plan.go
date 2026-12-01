@@ -8,8 +8,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	"github.com/viliakov/pvc-resizer/internal/live"
-	"github.com/viliakov/pvc-resizer/internal/target"
+	"github.com/stackvista/pvc-resizer/internal/live"
+	"github.com/stackvista/pvc-resizer/internal/target"
 )
 
 type Mode string

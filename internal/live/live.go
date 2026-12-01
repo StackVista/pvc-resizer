@@ -13,7 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/viliakov/pvc-resizer/internal/target"
+	"github.com/stackvista/pvc-resizer/internal/target"
 )
 
 type State struct {

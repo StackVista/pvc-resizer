@@ -16,9 +16,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/viliakov/pvc-resizer/internal/clock"
-	"github.com/viliakov/pvc-resizer/internal/events"
-	"github.com/viliakov/pvc-resizer/internal/state"
+	"github.com/stackvista/pvc-resizer/internal/clock"
+	"github.com/stackvista/pvc-resizer/internal/events"
+	"github.com/stackvista/pvc-resizer/internal/state"
 )
 
 const (

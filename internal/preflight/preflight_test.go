@@ -8,12 +8,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
-	"github.com/viliakov/pvc-resizer/internal/live"
-	"github.com/viliakov/pvc-resizer/internal/plan"
-	"github.com/viliakov/pvc-resizer/internal/preflight"
-	"github.com/viliakov/pvc-resizer/internal/storageclass"
-	"github.com/viliakov/pvc-resizer/internal/target"
-	. "github.com/viliakov/pvc-resizer/internal/testutil"
+	"github.com/stackvista/pvc-resizer/internal/live"
+	"github.com/stackvista/pvc-resizer/internal/plan"
+	"github.com/stackvista/pvc-resizer/internal/preflight"
+	"github.com/stackvista/pvc-resizer/internal/storageclass"
+	"github.com/stackvista/pvc-resizer/internal/target"
+	. "github.com/stackvista/pvc-resizer/internal/testutil"
 )
 
 type scStub struct {
