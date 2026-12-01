@@ -8,10 +8,14 @@ import (
 
 const RetryWindow = 6 * time.Hour
 
-// EBS reports the per-volume modification cooldown as an OPTIMIZING-state rejection on sandbox-main (ebs-csi 1.47), not as VolumeModificationRateExceeded.
-var rateLimit = regexp.MustCompile(`VolumeModificationRateExceeded|6 hours|in OPTIMIZING state, cannot currently modify`)
+var rateLimit = regexp.MustCompile(`VolumeModificationRateExceeded|6 hours`)
 
-func IsRateLimit(msg string) bool { return rateLimit.MatchString(msg) }
+// EBS rejects a modification while the previous one is still optimizing; the external resizer retries it, so it clears without a cooldown (observed on gp3, ebs-csi 1.47).
+var transient = regexp.MustCompile(`in OPTIMIZING state, cannot currently modify`)
+
+func IsRateLimit(msg string) bool { return rateLimit.MatchString(msg) && !transient.MatchString(msg) }
+
+func IsTransient(msg string) bool { return transient.MatchString(msg) }
 
 // ErrRateLimited reports a cloud volume-modification rate limit on a PVC.
 type ErrRateLimited struct {
