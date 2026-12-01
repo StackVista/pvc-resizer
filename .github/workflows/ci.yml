@@ -228,7 +228,7 @@ jobs:
       - name: Build and push multi-arch image
         env:
           EVENT_NAME: ${{ github.event_name }}
-          COMMIT: ${{ github.sha }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           tags=("sha-${COMMIT::7}")
           if [ "${EVENT_NAME}" = push ]; then
