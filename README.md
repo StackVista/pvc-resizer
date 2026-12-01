@@ -23,9 +23,13 @@ mise install
 go vet ./...
 golangci-lint run
 go test -race ./...
-docker build --build-arg VERSION=dev -t pvc-resizer:dev .
-docker run --rm pvc-resizer:dev version
+goreleaser release --snapshot --clean --skip=publish
+go run ./cmd/pvc-resizer version
 ```
+
+## Images
+
+CI pushes `quay.io/stackstate/pvc-resizer:sha-<shortsha>` (multi-arch) for every commit on main and for PRs from this repository, plus `main` on main. Releases publish `vX.Y.Z` and GitHub release binaries for linux amd64 and arm64.
 
 ## Run locally
 
