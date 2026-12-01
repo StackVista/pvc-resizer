@@ -1,0 +1,5 @@
+FROM registry.suse.com/bci/bci-micro:16.1@sha256:fefab9e733eb35ae19294ed3db2a408794f297d765c472199a1cac0ec00f39af
+ARG TARGETPLATFORM
+COPY ${TARGETPLATFORM}/pvc-resizer /usr/local/bin/pvc-resizer
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/pvc-resizer"]
