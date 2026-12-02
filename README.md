@@ -68,7 +68,7 @@ Rollback mode only does step 4 and never patches PVCs.
 | Code | Meaning |
 |---|---|
 | 0 | done, or nothing to do |
-| 1 | pre-flight failure, dry run with planned changes, resize failure, rate limit (`VolumeModificationRateExceeded`, retry after `requested-at` + 6h), interruption by SIGTERM or deadline ("interrupted; re-run helm upgrade to resume"), Lease lost |
+| 1 | pre-flight failure, dry run with planned changes, resize failure, infeasible resize (`ControllerResizeInfeasible` or `NodeResizeInfeasible`, with the driver message), interruption by SIGTERM or deadline ("interrupted; re-run helm upgrade to resume"), Lease lost |
 | 2 | invalid configuration |
 
 ### Events
@@ -81,7 +81,8 @@ Written to `events.k8s.io/v1` on exit, also when interrupted.
 | `PodRestartedForResize` | Normal | Pod |
 | `StatefulSetOrphaned` | Normal | StatefulSet |
 | `VolumeResizeFailed` | Warning | PVC or StatefulSet |
-| `VolumeResizeRateLimited` | Warning | PVC |
+| `VolumeResizeRetrying` | Warning | PVC, driver message while Kubernetes retries |
+| `VolumeResizeInfeasible` | Warning | PVC |
 | `VolumeResizePlanned`, `PreflightFailed` and planner findings | Normal / Warning | dry run and pre-flight |
 
 A one-line summary per StatefulSet goes to stdout: `statefulset/<name> expanded=<n> restarted=<n> recreated=<bool>`.

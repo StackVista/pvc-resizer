@@ -249,21 +249,21 @@ func TestT4Unattached(t *testing.T) {
 	}
 }
 
-func twoSTS(rateMode Mode) *env {
+func twoSTS(mode Mode) *env {
 	o := append(objs("a", 1, "50Gi", "60Gi", true), objs("b", 1, "50Gi", "60Gi", true)...)
 	e := newEnv(o...)
-	e.sim.SetMode("data-a-0", rateMode)
+	e.sim.SetMode("data-a-0", mode)
 	return e
 }
 
-func assertRateLimited(t *testing.T, e *env, err error) {
+func assertInfeasible(t *testing.T, e *env, err error, msg string) {
 	t.Helper()
-	var rl *execute.ErrRateLimited
-	if !errors.As(err, &rl) {
+	var inf *execute.ErrResizeInfeasible
+	if !errors.As(err, &inf) {
 		t.Fatalf("err = %v", err)
 	}
-	if rl.PVC != "data-a-0" || !rl.RetryAfter.Equal(t0.Add(6*time.Hour)) || !rl.RequestedAt.Equal(t0) {
-		t.Errorf("rate limit = %+v", rl)
+	if inf.PVC != "data-a-0" || inf.Stage != "controller" || inf.Message != msg {
+		t.Errorf("infeasible = %+v", inf)
 	}
 	if _, gerr := getSTS(e.c, "a"); gerr != nil {
 		t.Errorf("sts a deleted: %v", gerr)
@@ -276,15 +276,15 @@ func assertRateLimited(t *testing.T, e *env, err error) {
 			t.Errorf("b was touched: %s", pa.GetName())
 		}
 	}
-	if !contains(e.rec.Reasons(), "VolumeResizeRateLimited") {
+	if !contains(e.rec.Reasons(), "VolumeResizeInfeasible") {
 		t.Errorf("reasons = %v", e.rec.Reasons())
 	}
 }
 
-func TestT5T14RateLimitConditionFailsFast(t *testing.T) {
-	e := twoSTS(RateCond)
+func TestT5T14InfeasibleFailsFast(t *testing.T) {
+	e := twoSTS(Infeasible)
 	err := e.run(context.Background(), plan.ModeUpgrade)
-	assertRateLimited(t, e, err)
+	assertInfeasible(t, e, err, DriverMsg)
 	for _, a := range writes(e.c) {
 		if a.GetResource().Resource == "statefulsets" && a.GetVerb() == "patch" && a.(k8stesting.PatchAction).GetName() == "b" {
 			t.Error("sts b annotated")
@@ -292,15 +292,50 @@ func TestT5T14RateLimitConditionFailsFast(t *testing.T) {
 	}
 }
 
-func TestT6RateLimitEvent(t *testing.T) {
+func TestT6InfeasibleMessageFromEvent(t *testing.T) {
 	e := twoSTS(Stuck)
 	_, _ = e.c.CoreV1().Events(NS).Create(context.Background(), &corev1.Event{
 		ObjectMeta:     metav1.ObjectMeta{Name: "ev1", Namespace: NS},
 		InvolvedObject: corev1.ObjectReference{Kind: "PersistentVolumeClaim", Name: "data-a-0", Namespace: NS},
-		Type:           corev1.EventTypeWarning, Reason: "VolumeResizeFailed", Message: "Resize failed: " + RateMsg,
+		Type:           corev1.EventTypeWarning, Reason: "VolumeResizeFailed", Message: "Resize failed: " + DriverMsg,
 	}, metav1.CreateOptions{})
+	e.sim.OnPVCGet = func(name string, _ int) {
+		if name != "data-a-0" {
+			return
+		}
+		obj, _ := e.c.Tracker().Get(corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"), NS, name)
+		pvc := obj.(*corev1.PersistentVolumeClaim)
+		pvc.Status.AllocatedResourceStatuses = map[corev1.ResourceName]corev1.ClaimResourceStatus{
+			corev1.ResourceStorage: corev1.PersistentVolumeClaimControllerResizeInfeasible}
+		_ = e.c.Tracker().Update(corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"), pvc, NS)
+	}
 	err := e.run(context.Background(), plan.ModeUpgrade)
-	assertRateLimited(t, e, err)
+	assertInfeasible(t, e, err, "Resize failed: "+DriverMsg)
+}
+
+func TestDriverErrorKeepsWaiting(t *testing.T) {
+	e := newEnv(objs("a", 1, "50Gi", "60Gi", true)...)
+	e.sim.SetMode("data-a-0", DriverError)
+	e.sim.OnPVCGet = func(name string, n int) {
+		if name == "data-a-0" && n == 4 {
+			e.sim.SetMode(name, Online)
+		}
+	}
+	if err := e.run(context.Background(), plan.ModeUpgrade); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, r := range e.rec.Reasons() {
+		if r == "VolumeResizeRetrying" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("VolumeResizeRetrying events = %d, reasons = %v", n, e.rec.Reasons())
+	}
+	if !contains(e.rec.Reasons(), "VolumeResized") {
+		t.Errorf("reasons = %v", e.rec.Reasons())
+	}
 }
 
 func TestT7T8InterruptAndResume(t *testing.T) {

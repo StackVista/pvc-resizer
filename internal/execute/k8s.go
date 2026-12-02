@@ -26,6 +26,7 @@ const (
 
 	ReasonPodRestarted    = "PodRestartedForResize"
 	ReasonSTSOrphaned     = "StatefulSetOrphaned"
+	ReasonResizeRetrying  = "VolumeResizeRetrying"
 	conditionNodeResizeNP = corev1.PersistentVolumeClaimConditionType("NodeResizePending")
 )
 
@@ -95,7 +96,7 @@ func anyResizeActivity(pvc *corev1.PersistentVolumeClaim) bool {
 	for _, c := range pvc.Status.Conditions {
 		switch c.Type {
 		case corev1.PersistentVolumeClaimResizing, corev1.PersistentVolumeClaimFileSystemResizePending,
-			conditionNodeResizeNP, corev1.PersistentVolumeClaimControllerResizeError:
+			conditionNodeResizeNP, corev1.PersistentVolumeClaimControllerResizeError, corev1.PersistentVolumeClaimNodeResizeError:
 			return true
 		}
 	}
@@ -109,16 +110,12 @@ func NeedsAwait(pvc *corev1.PersistentVolumeClaim, size resource.Quantity) bool 
 	return c.Cmp(size) < 0 || anyResizeActivity(pvc)
 }
 
-func (k *K8s) rateLimited(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (*ErrRateLimited, error) {
-	msg := ""
-	for _, c := range pvc.Status.Conditions {
-		if c.Type == corev1.PersistentVolumeClaimControllerResizeError && IsRateLimit(c.Message) {
-			msg = strings.TrimSpace(c.Message)
-		}
+func (k *K8s) infeasible(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (*ErrResizeInfeasible, error) {
+	stage, ok := InfeasibleStage(pvc)
+	if !ok {
+		return nil, nil
 	}
-	if msg == "" && pvc.Status.AllocatedResourceStatuses[corev1.ResourceStorage] == corev1.PersistentVolumeClaimControllerResizeInfeasible {
-		msg = string(corev1.PersistentVolumeClaimControllerResizeInfeasible)
-	}
+	msg := ResizeErrorMessage(pvc)
 	if msg == "" {
 		evs, err := k.Client.CoreV1().Events(pvc.Namespace).List(ctx, metav1.ListOptions{FieldSelector: "involvedObject.name=" + pvc.Name})
 		if err != nil {
@@ -126,7 +123,7 @@ func (k *K8s) rateLimited(ctx context.Context, pvc *corev1.PersistentVolumeClaim
 		}
 		reqAt, _ := state.GetRequestedAt(pvc)
 		for _, e := range evs.Items {
-			if e.InvolvedObject.Name != pvc.Name || e.Type != corev1.EventTypeWarning || !IsRateLimit(e.Message) {
+			if e.InvolvedObject.Name != pvc.Name || e.Type != corev1.EventTypeWarning {
 				continue
 			}
 			if t := eventTime(e); !t.IsZero() && t.Before(reqAt) {
@@ -136,13 +133,9 @@ func (k *K8s) rateLimited(ctx context.Context, pvc *corev1.PersistentVolumeClaim
 		}
 	}
 	if msg == "" {
-		return nil, nil
+		msg = string(pvc.Status.AllocatedResourceStatuses[corev1.ResourceStorage])
 	}
-	at, ok := state.GetRequestedAt(pvc)
-	if !ok {
-		at = k.Clock.Now()
-	}
-	return &ErrRateLimited{PVC: pvc.Name, RequestedAt: at, RetryAfter: at.Add(RetryWindow), Message: msg}, nil
+	return &ErrResizeInfeasible{PVC: pvc.Name, Stage: stage, Message: msg}, nil
 }
 
 func eventTime(e corev1.Event) time.Time {
@@ -194,6 +187,12 @@ func (k *K8s) pvReflects(ctx context.Context, pvc *corev1.PersistentVolumeClaim,
 
 func (k *K8s) AwaitResize(ctx context.Context, pvc *corev1.PersistentVolumeClaim, size resource.Quantity) (Outcome, error) {
 	seen := map[corev1.PersistentVolumeClaimConditionType]time.Time{}
+	lastErr := ""
+	defer func() {
+		if lastErr != "" && ctx.Err() != nil {
+			k.Log.Warn("stopped while the driver still rejects the resize", "pvc", pvc.Name, "message", lastErr)
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -202,10 +201,15 @@ func (k *K8s) AwaitResize(ctx context.Context, pvc *corev1.PersistentVolumeClaim
 		if err != nil {
 			return "", fmt.Errorf("get pvc %s: %w", pvc.Name, err)
 		}
-		if rl, err := k.rateLimited(ctx, cur); err != nil {
+		if inf, err := k.infeasible(ctx, cur); err != nil {
 			return "", err
-		} else if rl != nil {
-			return "", rl
+		} else if inf != nil {
+			return "", inf
+		}
+		if msg := ResizeErrorMessage(cur); msg != "" && msg != lastErr {
+			lastErr = msg
+			k.Log.Warn("driver rejected the resize, waiting for retry", "pvc", cur.Name, "message", msg)
+			k.Recorder.Warning(events.PVCRef(cur.Namespace, cur.Name), ReasonResizeRetrying, msg)
 		}
 		if !NeedsAwait(cur, size) {
 			return Done, nil

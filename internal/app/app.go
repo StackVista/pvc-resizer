@@ -46,11 +46,11 @@ var (
 )
 
 const (
-	ReasonResized     = "VolumeResized"
-	ReasonResizeFail  = "VolumeResizeFailed"
-	ReasonRateLimited = "VolumeResizeRateLimited"
-	flushTimeout      = 10 * time.Second
-	maxRestarts       = 3
+	ReasonResized    = "VolumeResized"
+	ReasonResizeFail = "VolumeResizeFailed"
+	ReasonInfeasible = "VolumeResizeInfeasible"
+	flushTimeout     = 10 * time.Second
+	maxRestarts      = 3
 )
 
 type Deps struct {

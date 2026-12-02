@@ -22,11 +22,12 @@ type Mode int
 const (
 	Online Mode = iota
 	FSPending
-	RateCond
+	DriverError
+	Infeasible
 	Stuck
 )
 
-const RateMsg = "rpc error: VolumeModificationRateExceeded: you've reached the maximum modification rate per volume limit; wait at least 6 hours"
+const DriverMsg = "rpc error: code = Internal desc = could not resize volume"
 
 var (
 	gvrPVC   = corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
@@ -101,6 +102,8 @@ func (s *Sim) getPVC(a k8stesting.Action) (bool, runtime.Object, error) {
 		switch mode {
 		case Online:
 			pvc.Status.Capacity[corev1.ResourceStorage] = req
+			pvc.Status.Conditions = nil
+			pvc.Status.AllocatedResourceStatuses = nil
 		case FSPending:
 			if !hasCond(pvc, corev1.PersistentVolumeClaimFileSystemResizePending) {
 				pvc.Status.Conditions = append(pvc.Status.Conditions, corev1.PersistentVolumeClaimCondition{
@@ -108,13 +111,18 @@ func (s *Sim) getPVC(a k8stesting.Action) (bool, runtime.Object, error) {
 					LastTransitionTime: metav1.NewTime(s.Clock.Now()),
 				})
 			}
-		case RateCond:
+		case DriverError, Infeasible:
 			if !hasCond(pvc, corev1.PersistentVolumeClaimControllerResizeError) {
 				pvc.Status.Conditions = append(pvc.Status.Conditions, corev1.PersistentVolumeClaimCondition{
-					Type: corev1.PersistentVolumeClaimControllerResizeError, Status: corev1.ConditionTrue, Message: RateMsg,
+					Type: corev1.PersistentVolumeClaimControllerResizeError, Status: corev1.ConditionTrue, Message: DriverMsg,
 					LastTransitionTime: metav1.NewTime(s.Clock.Now()),
 				})
 			}
+			st := corev1.PersistentVolumeClaimControllerResizeInProgress
+			if mode == Infeasible {
+				st = corev1.PersistentVolumeClaimControllerResizeInfeasible
+			}
+			pvc.Status.AllocatedResourceStatuses = map[corev1.ResourceName]corev1.ClaimResourceStatus{corev1.ResourceStorage: st}
 		}
 	}
 	if err := s.C.Tracker().Update(gvrPVC, pvc, pvc.Namespace); err != nil {

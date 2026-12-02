@@ -146,7 +146,7 @@ func runResize(args []string) int {
 		Namespace: *ns, ReleaseRevision: revision, Mode: m, DryRun: *dryRun,
 		StorageClassCheck: *scCheck, FSRestartAfter: fsRestart, Deadline: deadline, PodName: podName,
 	}
-	var rl *execute.ErrRateLimited
+	var inf *execute.ErrResizeInfeasible
 	err = app.Resize(ctx, cfg, app.Deps{
 		Client:   client,
 		Targets:  target.ConfigMapSource{Client: client},
@@ -163,8 +163,8 @@ func runResize(args []string) int {
 	case errors.Is(err, app.ErrInterrupted):
 		log.Error("interrupted", "error", err)
 		return 1
-	case errors.As(err, &rl):
-		log.Error("volume modification rate limited", "pvc", rl.PVC, "retryAfter", rl.RetryAfter, "error", err)
+	case errors.As(err, &inf):
+		log.Error("volume resize infeasible", "pvc", inf.PVC, "stage", inf.Stage, "error", err)
 		return 1
 	case errors.Is(err, app.ErrChangesPlanned):
 		log.Warn("dry run: volume changes are planned")

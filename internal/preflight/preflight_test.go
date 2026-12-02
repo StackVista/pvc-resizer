@@ -2,6 +2,7 @@ package preflight_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -83,14 +84,23 @@ func TestPreflight(t *testing.T) {
 			t.Fatalf("failures: %+v", f)
 		}
 	})
-	t.Run("recent rate-limit error fails", func(t *testing.T) {
+	t.Run("infeasible resize fails", func(t *testing.T) {
 		pvc := PVC("data", "kafka", 0, "50Gi")
 		pvc.Status.Conditions = []corev1.PersistentVolumeClaimCondition{{
-			Type: corev1.PersistentVolumeClaimControllerResizeError, Status: corev1.ConditionTrue,
-			Message: "VolumeModificationRateExceeded: You've reached the maximum modification rate per volume limit",
-		}}
+			Type: corev1.PersistentVolumeClaimControllerResizeError, Status: corev1.ConditionTrue, Message: "boom"}}
+		pvc.Status.AllocatedResourceStatuses = map[corev1.ResourceName]corev1.ClaimResourceStatus{
+			corev1.ResourceStorage: corev1.PersistentVolumeClaimControllerResizeInfeasible}
 		f, _ := run(t, targets("60Gi"), storageclass.NoopChecker{}, STS("kafka", "data", "50Gi", "gp3"), pvc)
-		if len(f) != 1 || f[0].Reason != preflight.ReasonRateLimited {
+		if len(f) != 1 || f[0].Reason != preflight.ReasonInfeasible || !strings.Contains(f[0].Message, "boom") {
+			t.Fatalf("failures: %+v", f)
+		}
+	})
+	t.Run("node infeasible fails", func(t *testing.T) {
+		pvc := PVC("data", "kafka", 0, "50Gi")
+		pvc.Status.AllocatedResourceStatuses = map[corev1.ResourceName]corev1.ClaimResourceStatus{
+			corev1.ResourceStorage: corev1.PersistentVolumeClaimNodeResizeInfeasible}
+		f, _ := run(t, targets("60Gi"), storageclass.NoopChecker{}, STS("kafka", "data", "50Gi", "gp3"), pvc)
+		if len(f) != 1 || f[0].Reason != preflight.ReasonInfeasible || !strings.Contains(f[0].Message, "node resize infeasible") {
 			t.Fatalf("failures: %+v", f)
 		}
 	})

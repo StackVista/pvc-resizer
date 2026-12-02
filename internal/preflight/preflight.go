@@ -3,7 +3,6 @@ package preflight
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -16,7 +15,7 @@ import (
 
 const (
 	ReasonNotBound      = "PVCNotBound"
-	ReasonRateLimited   = "VolumeResizeRateLimited"
+	ReasonInfeasible    = "VolumeResizeInfeasible"
 	ReasonNotExpandable = "StorageClassNotExpandable"
 )
 
@@ -42,10 +41,10 @@ func Check(ctx context.Context, p plan.Plan, ts []target.Target, ls live.State, 
 				})
 				continue
 			}
-			if msg := rateLimitMessage(pvc); msg != "" {
+			if stage, ok := execute.InfeasibleStage(pvc); ok {
 				failures = append(failures, plan.Finding{
-					Kind: "PersistentVolumeClaim", Name: e.Name, Reason: ReasonRateLimited,
-					Message: "recent volume modification error: " + msg,
+					Kind: "PersistentVolumeClaim", Name: e.Name, Reason: ReasonInfeasible,
+					Message: infeasibleMessage(pvc, stage),
 				})
 			}
 			name := scName(pvc, scByVCT[it.StatefulSet+"/"+e.VCT])
@@ -81,11 +80,10 @@ func scName(pvc *corev1.PersistentVolumeClaim, fromTarget *string) string {
 	return ""
 }
 
-func rateLimitMessage(pvc *corev1.PersistentVolumeClaim) string {
-	for _, c := range pvc.Status.Conditions {
-		if c.Type == corev1.PersistentVolumeClaimControllerResizeError && execute.IsRateLimit(c.Message) {
-			return strings.TrimSpace(c.Message)
-		}
+func infeasibleMessage(pvc *corev1.PersistentVolumeClaim, stage string) string {
+	msg := execute.ResizeErrorMessage(pvc)
+	if msg == "" {
+		msg = string(pvc.Status.AllocatedResourceStatuses[corev1.ResourceStorage])
 	}
-	return ""
+	return (&execute.ErrResizeInfeasible{PVC: pvc.Name, Stage: stage, Message: msg}).Error()
 }

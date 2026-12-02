@@ -39,8 +39,8 @@ type claim struct {
 
 func runItem(ctx context.Context, cfg Config, d Deps, it plan.Item, ts []target.Target, ls live.State, runID string) (err error) {
 	defer func() {
-		var rl *execute.ErrRateLimited
-		if err != nil && ctx.Err() == nil && !errors.As(err, &rl) {
+		var inf *execute.ErrResizeInfeasible
+		if err != nil && ctx.Err() == nil && !errors.As(err, &inf) {
 			d.Recorder.Warning(events.StatefulSetRef(cfg.Namespace, it.StatefulSet), ReasonResizeFail, err.Error())
 		}
 	}()
@@ -200,9 +200,9 @@ func resized(cfg Config, d Deps, c claim) {
 }
 
 func resizeErr(cfg Config, d Deps, c claim, err error) error {
-	var rl *execute.ErrRateLimited
-	if errors.As(err, &rl) {
-		d.Recorder.Warning(events.PVCRef(cfg.Namespace, c.pvc.Name), ReasonRateLimited, rl.Error())
+	var inf *execute.ErrResizeInfeasible
+	if errors.As(err, &inf) {
+		d.Recorder.Warning(events.PVCRef(cfg.Namespace, c.pvc.Name), ReasonInfeasible, inf.Error())
 	}
 	return err
 }
