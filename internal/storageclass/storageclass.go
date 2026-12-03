@@ -2,8 +2,11 @@ package storageclass
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -28,15 +31,28 @@ func (n NoopChecker) Expandable(context.Context, string) (Verdict, error) {
 	return Unknown, nil
 }
 
-// APIChecker is a placeholder and is not wired up.
+// APIChecker reads allowVolumeExpansion from the StorageClass. A missing class
+// is No; a Forbidden read is an error because the verdict would be a guess.
 type APIChecker struct {
 	Client kubernetes.Interface
 	Log    *slog.Logger
 }
 
-func (a APIChecker) Expandable(context.Context, string) (Verdict, error) {
-	if a.Log != nil {
-		a.Log.Warn("storage class expansion check not implemented")
+func (a APIChecker) Expandable(ctx context.Context, name string) (Verdict, error) {
+	sc, err := a.Client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		if a.Log != nil {
+			a.Log.Warn("storage class does not exist", "storageClass", name)
+		}
+		return No, nil
+	case apierrors.IsForbidden(err):
+		return Unknown, fmt.Errorf("get storageclass %q is forbidden; the resizer ClusterRole needs get on storageclasses.storage.k8s.io: %w", name, err)
+	case err != nil:
+		return Unknown, fmt.Errorf("get storageclass %q: %w", name, err)
 	}
-	return Unknown, nil
+	if sc.AllowVolumeExpansion != nil && *sc.AllowVolumeExpansion {
+		return Yes, nil
+	}
+	return No, nil
 }

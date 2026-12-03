@@ -62,7 +62,7 @@ func Check(ctx context.Context, p plan.Plan, ts []target.Target, ls live.State, 
 			if v == storageclass.No {
 				failures = append(failures, plan.Finding{
 					Kind: "PersistentVolumeClaim", Name: e.Name, Reason: ReasonNotExpandable,
-					Message: fmt.Sprintf("storage class %q does not allow volume expansion", name),
+					Message: fmt.Sprintf("storage class %q does not allow volume expansion or does not exist", name),
 				})
 			}
 		}
