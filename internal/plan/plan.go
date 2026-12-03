@@ -67,17 +67,29 @@ type Planner interface {
 	Plan(ts []target.Target, ls live.State, m Mode) Plan
 }
 
-type Default struct{}
+// ShrinkPolicy decides what an upgrade does with a desired size below the live template.
+type ShrinkPolicy string
 
-func (Default) Plan(ts []target.Target, ls live.State, m Mode) Plan { return Build(ts, ls, m) }
+const (
+	ShrinkFail     ShrinkPolicy = "fail"
+	ShrinkTemplate ShrinkPolicy = "template"
+)
 
-func Build(ts []target.Target, ls live.State, m Mode) Plan {
+type Default struct{ Shrink ShrinkPolicy }
+
+func (d Default) Plan(ts []target.Target, ls live.State, m Mode) Plan {
+	return BuildWith(ts, ls, m, d.Shrink)
+}
+
+func Build(ts []target.Target, ls live.State, m Mode) Plan { return BuildWith(ts, ls, m, ShrinkFail) }
+
+func BuildWith(ts []target.Target, ls live.State, m Mode, shrink ShrinkPolicy) Plan {
 	var p Plan
 	for _, t := range ts {
 		item := Item{StatefulSet: t.StatefulSet}
 		sts := ls.StatefulSets[t.StatefulSet]
 		for _, v := range t.VCTs {
-			planVCT(&p, &item, t.StatefulSet, v, sts, ls, m)
+			planVCT(&p, &item, t.StatefulSet, v, sts, ls, m, shrink)
 		}
 		if len(item.Expand) > 0 || item.Recreate {
 			p.Items = append(p.Items, item)
@@ -116,7 +128,7 @@ func sameModes(a, b []corev1.PersistentVolumeAccessMode) bool {
 	return slices.Equal(x, y)
 }
 
-func planVCT(p *Plan, item *Item, stsName string, v target.VCT, sts *appsv1.StatefulSet, ls live.State, m Mode) {
+func planVCT(p *Plan, item *Item, stsName string, v target.VCT, sts *appsv1.StatefulSet, ls live.State, m Mode, shrink ShrinkPolicy) {
 	claims := ls.ClaimsFor(v.Name, stsName)
 	desired := v.Storage
 	stsRef := func(reason, msg string) Finding {
@@ -172,7 +184,7 @@ func planVCT(p *Plan, item *Item, stsName string, v target.VCT, sts *appsv1.Stat
 	cur := requested(tmpl)
 	cmp := desired.Cmp(cur)
 
-	if m == ModeRollback {
+	if m == ModeRollback || (cmp < 0 && shrink == ShrinkTemplate) {
 		if cmp != 0 {
 			item.Recreate = true
 			item.TemplateChanges = append(item.TemplateChanges, TemplateChange{VCT: v.Name, From: cur.DeepCopy(), To: desired.DeepCopy()})
