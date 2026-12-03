@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -63,6 +64,16 @@ func run(args []string) int {
 	}
 }
 
+func splitList(v string) []string {
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func envBool(key string) bool {
 	b, _ := strconv.ParseBool(os.Getenv(key))
 	return b
@@ -92,7 +103,7 @@ func runResize(args []string) int {
 	ns := fs.String("namespace", os.Getenv("NAMESPACE"), "namespace of the release")
 	rev := fs.String("release-revision", os.Getenv("RELEASE_REVISION"), "Helm release revision")
 	scCheck := fs.Bool("storageclass-check", envBool("STORAGECLASS_CHECK"), "fail when a StorageClass does not allow volume expansion")
-	offline := fs.Bool("offline-resize", envBool("OFFLINE_RESIZE"), "resize with the StatefulSet stopped when the driver cannot expand attached volumes")
+	offline := fs.String("offline-storage-classes", os.Getenv("OFFLINE_STORAGE_CLASSES"), "comma-separated StorageClasses resized with the StatefulSet stopped")
 	consume := fs.Bool("consume-targets", envBool("CONSUME_TARGETS"), "delete the target ConfigMaps when the run ends")
 	shrink := fs.String("shrink-policy", envString("SHRINK_POLICY", "fail"), "fail|template: action for a desired size below the live template")
 	kubeconfig := fs.String("kubeconfig", "", "path to kubeconfig; defaults to in-cluster, then the standard loading rules")
@@ -169,7 +180,7 @@ func runResize(args []string) int {
 	cfg := app.Config{
 		Namespace: *ns, ReleaseRevision: revision, Mode: m, DryRun: *dryRun,
 		StorageClassCheck: *scCheck, FSRestartAfter: fsRestart, Deadline: deadline, PodName: podName,
-		ConsumeTargets: *consume,
+		ConsumeTargets: *consume, OfflineStorageClasses: splitList(*offline),
 	}
 	var inf *execute.ErrResizeInfeasible
 	var np *execute.ErrNoProgress
@@ -179,7 +190,7 @@ func runResize(args []string) int {
 		Planner: plan.Default{Shrink: sp},
 		Checker: checker,
 		Executor: &execute.K8s{Client: client, Clock: clock.Real{}, FSRestartAfter: fsRestart,
-			NoProgressTimeout: noProgress, OfflineResize: *offline, Recorder: rec, Log: log},
+			NoProgressTimeout: noProgress, Recorder: rec, Log: log},
 		Recorder: rec,
 		Out:      os.Stdout,
 		Log:      log,

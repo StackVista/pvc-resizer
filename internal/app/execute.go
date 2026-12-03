@@ -71,7 +71,8 @@ type runner struct {
 
 // run executes the plan in three phases so that no StatefulSet is deleted
 // before every online resize has settled: (A) mark and patch all PVCs,
-// (B) settle every claim, (C) orphan-delete, offline items last.
+// (B) settle every claim, (C) offline items, then the online orphan-deletes.
+// Offline items go first in (C) so their failure leaves the online StatefulSets intact.
 func (r *runner) run(p plan.Plan, ts []target.Target) error {
 	works := make([]*work, 0, len(p.Items))
 	for _, it := range p.Items {
@@ -84,6 +85,10 @@ func (r *runner) run(p plan.Plan, ts []target.Target) error {
 		if w.tgt == nil {
 			return fmt.Errorf("no target for statefulset %s", it.StatefulSet)
 		}
+		if r.cfg.Mode == plan.ModeUpgrade {
+			w.claims = collect(it, w.tgt, r.ls)
+			w.offline = r.offline(w.claims)
+		}
 		works = append(works, w)
 	}
 	if r.cfg.Mode == plan.ModeUpgrade {
@@ -94,15 +99,18 @@ func (r *runner) run(p plan.Plan, ts []target.Target) error {
 			r.flush()
 		}
 		for _, w := range works {
+			if w.offline {
+				continue
+			}
 			if err := r.settle(w); err != nil {
 				return r.failed(w, err)
 			}
 			r.flush()
 		}
 	}
-	for _, online := range []bool{true, false} {
+	for _, offline := range []bool{true, false} {
 		for _, w := range works {
-			if w.offline == online {
+			if w.offline != offline {
 				continue
 			}
 			if err := r.finish(w); err != nil {
@@ -120,7 +128,9 @@ func (r *runner) expand(w *work) (err error) {
 			return err
 		}
 	}
-	w.claims = collect(w.it, w.tgt, r.ls)
+	if w.offline {
+		return nil
+	}
 	for _, c := range w.claims {
 		if c.from == nil {
 			continue
@@ -132,8 +142,24 @@ func (r *runner) expand(w *work) (err error) {
 	return nil
 }
 
+// offline reports whether any claim to resize uses a StorageClass listed as offline-only.
+func (r *runner) offline(claims []claim) bool {
+	for _, c := range claims {
+		sc := c.pvc.Spec.StorageClassName
+		if sc == nil {
+			continue
+		}
+		for _, o := range r.cfg.OfflineStorageClasses {
+			if *sc == o {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *runner) settle(w *work) (err error) {
-	w.restarts, w.offline, err = settle(r.ctx, r.cfg, r.d, w.claims)
+	w.restarts, err = settle(r.ctx, r.cfg, r.d, w.claims)
 	return err
 }
 
@@ -174,6 +200,14 @@ func (r *runner) offlineResize(w *work) error {
 	}
 	if err := r.d.Executor.DeletePods(r.ctx, all); err != nil {
 		return err
+	}
+	for _, c := range w.claims {
+		if c.from == nil {
+			continue
+		}
+		if err := r.d.Executor.Expand(r.ctx, c.pvc, c.desired); err != nil {
+			return err
+		}
 	}
 	for _, c := range w.claims {
 		if err := r.d.Executor.AwaitControllerResize(r.ctx, c.pvc, c.desired); err != nil {
@@ -241,16 +275,14 @@ func clearPhase(ctx context.Context, d Deps, sts *appsv1.StatefulSet) error {
 	return nil
 }
 
-func settle(ctx context.Context, cfg Config, d Deps, claims []claim) (int, bool, error) {
+func settle(ctx context.Context, cfg Config, d Deps, claims []claim) (int, error) {
 	var needRestart, done []claim
 	for _, c := range claims {
 		out, err := d.Executor.AwaitResize(ctx, c.pvc, c.desired)
 		if err != nil {
-			return 0, false, resizeErr(cfg, d, c, err)
+			return 0, resizeErr(cfg, d, c, err)
 		}
 		switch out {
-		case execute.NeedsOffline:
-			return 0, true, nil
 		case execute.NeedsRestart:
 			needRestart = append(needRestart, c)
 		default:
@@ -263,33 +295,30 @@ func settle(ctx context.Context, cfg Config, d Deps, claims []claim) (int, bool,
 		for attempt := 0; ; attempt++ {
 			fresh, err := d.Client.CoreV1().PersistentVolumeClaims(cfg.Namespace).Get(ctx, c.pvc.Name, metav1.GetOptions{})
 			if err != nil {
-				return restarts, false, err
+				return restarts, err
 			}
 			if state.RestartedSinceRequest(fresh) && !execute.NeedsAwait(fresh, c.desired) {
 				break
 			}
 			out, err := d.Executor.AwaitResize(ctx, fresh, c.desired)
 			if err != nil {
-				return restarts, false, resizeErr(cfg, d, c, err)
-			}
-			if out == execute.NeedsOffline {
-				return restarts, true, nil
+				return restarts, resizeErr(cfg, d, c, err)
 			}
 			if out != execute.NeedsRestart {
 				break
 			}
 			if attempt >= maxRestarts {
-				return restarts, false, fmt.Errorf("pvc/%s still needs a filesystem resize after %d pod restarts", c.pvc.Name, maxRestarts)
+				return restarts, fmt.Errorf("pvc/%s still needs a filesystem resize after %d pod restarts", c.pvc.Name, maxRestarts)
 			}
 			pod, err := execute.MountingPod(ctx, d.Client, cfg.Namespace, c.pvc.Name)
 			if err != nil {
-				return restarts, false, err
+				return restarts, err
 			}
 			if pod == nil {
-				return restarts, false, fmt.Errorf("no pod mounts pvc/%s", c.pvc.Name)
+				return restarts, fmt.Errorf("no pod mounts pvc/%s", c.pvc.Name)
 			}
 			if err := d.Executor.RestartPod(ctx, pod); err != nil {
-				return restarts, false, resizeErr(cfg, d, c, err)
+				return restarts, resizeErr(cfg, d, c, err)
 			}
 			restarts++
 		}
@@ -298,7 +327,7 @@ func settle(ctx context.Context, cfg Config, d Deps, claims []claim) (int, bool,
 	for _, c := range done {
 		resized(cfg, d, c)
 	}
-	return restarts, false, nil
+	return restarts, nil
 }
 
 func resized(cfg Config, d Deps, c claim) {

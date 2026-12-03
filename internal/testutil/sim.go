@@ -28,6 +28,8 @@ const (
 	// Offline reports a controller error while a pod mounts the PVC and
 	// completes the resize once none does. Deleting such a pod removes it.
 	Offline
+	// OfflineStuck is Offline whose resize never completes.
+	OfflineStuck
 )
 
 const DriverMsg = "rpc error: code = Internal desc = could not resize volume"
@@ -114,8 +116,8 @@ func (s *Sim) getPVC(a k8stesting.Action) (bool, runtime.Object, error) {
 					LastTransitionTime: metav1.NewTime(s.Clock.Now()),
 				})
 			}
-		case Offline:
-			if s.mounted(pvc.Name) {
+		case Offline, OfflineStuck:
+			if mode == OfflineStuck || s.mounted(pvc.Name) {
 				if !hasCond(pvc, corev1.PersistentVolumeClaimControllerResizeError) {
 					pvc.Status.Conditions = append(pvc.Status.Conditions, corev1.PersistentVolumeClaimCondition{
 						Type: corev1.PersistentVolumeClaimControllerResizeError, Status: corev1.ConditionTrue, Message: DriverMsg,
@@ -168,7 +170,7 @@ func (s *Sim) offlinePod(p *corev1.Pod) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, v := range p.Spec.Volumes {
-		if v.PersistentVolumeClaim != nil && s.modes[v.PersistentVolumeClaim.ClaimName] == Offline {
+		if v.PersistentVolumeClaim != nil && (s.modes[v.PersistentVolumeClaim.ClaimName] == Offline || s.modes[v.PersistentVolumeClaim.ClaimName] == OfflineStuck) {
 			return true
 		}
 	}

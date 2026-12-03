@@ -25,10 +25,11 @@ import (
 const (
 	DefaultPoll = 5 * time.Second
 
-	ReasonPodRestarted    = "PodRestartedForResize"
-	ReasonSTSOrphaned     = "StatefulSetOrphaned"
-	ReasonResizeRetrying  = "VolumeResizeRetrying"
-	conditionNodeResizeNP = corev1.PersistentVolumeClaimConditionType("NodeResizePending")
+	ReasonPodRestarted     = "PodRestartedForResize"
+	ReasonSTSOrphaned      = "StatefulSetOrphaned"
+	ReasonResizeRetrying   = "VolumeResizeRetrying"
+	ReasonReplicasNotReady = "ReplicasNotReady"
+	conditionNodeResizeNP  = corev1.PersistentVolumeClaimConditionType("NodeResizePending")
 )
 
 type K8s struct {
@@ -38,10 +39,8 @@ type K8s struct {
 	FSRestartAfter time.Duration
 	// NoProgressTimeout fails a wait whose PVC status stops changing; 0 disables it.
 	NoProgressTimeout time.Duration
-	// OfflineResize lets AwaitResize report NeedsOffline for a persistent controller error.
-	OfflineResize bool
-	Recorder      events.Recorder
-	Log           *slog.Logger
+	Recorder          events.Recorder
+	Log               *slog.Logger
 }
 
 func (k *K8s) poll() time.Duration {
@@ -183,7 +182,6 @@ func (k *K8s) AwaitResize(ctx context.Context, pvc *corev1.PersistentVolumeClaim
 	seen := map[corev1.PersistentVolumeClaimConditionType]time.Time{}
 	lastErr := ""
 	prog := &progress{clock: k.Clock}
-	var ctrlErrSince time.Time
 	defer func() {
 		if lastErr != "" && ctx.Err() != nil {
 			k.Log.Warn("stopped while the driver still rejects the resize", "pvc", pvc.Name, "message", lastErr)
@@ -234,17 +232,6 @@ func (k *K8s) AwaitResize(ctx context.Context, pvc *corev1.PersistentVolumeClaim
 				return NeedsRestart, nil
 			}
 		}
-		if t, ok := controllerErrorSince(cur); ok && k.OfflineResize && pod != nil {
-			if t.IsZero() {
-				if ctrlErrSince.IsZero() {
-					ctrlErrSince = k.Clock.Now()
-				}
-				t = ctrlErrSince
-			}
-			if k.Clock.Now().Sub(t) >= k.FSRestartAfter {
-				return NeedsOffline, nil
-			}
-		}
 		if err := k.checkProgress(prog, cur, size, lastErr); err != nil {
 			return "", err
 		}
@@ -286,15 +273,6 @@ func (k *K8s) AwaitControllerResize(ctx context.Context, pvc *corev1.PersistentV
 	}
 }
 
-func controllerErrorSince(pvc *corev1.PersistentVolumeClaim) (time.Time, bool) {
-	for _, c := range pvc.Status.Conditions {
-		if c.Type == corev1.PersistentVolumeClaimControllerResizeError {
-			return c.LastTransitionTime.Time, true
-		}
-	}
-	return time.Time{}, false
-}
-
 func (k *K8s) checkProgress(p *progress, pvc *corev1.PersistentVolumeClaim, size resource.Quantity, lastErr string) error {
 	p.observe(pvc)
 	if k.NoProgressTimeout <= 0 {
@@ -308,7 +286,7 @@ func (k *K8s) checkProgress(p *progress, pvc *corev1.PersistentVolumeClaim, size
 		if msg == "" {
 			msg = lastErr
 		}
-		return &ErrNoProgress{PVC: pvc.Name, Idle: idle, Message: msg, OfflineEnabled: k.OfflineResize}
+		return &ErrNoProgress{PVC: pvc.Name, Idle: idle, Message: msg}
 	}
 	return nil
 }
@@ -373,6 +351,7 @@ func (k *K8s) RestartPod(ctx context.Context, pod *corev1.Pod) error {
 
 // awaitSiblingsReady blocks until the pod's StatefulSet has all replicas Ready,
 // so a restart never takes down a second replica. Skipped without a StatefulSet.
+// Bounded by NoProgressTimeout when set.
 func (k *K8s) awaitSiblingsReady(ctx context.Context, pod *corev1.Pod) error {
 	owner := ""
 	for _, o := range pod.OwnerReferences {
@@ -383,7 +362,7 @@ func (k *K8s) awaitSiblingsReady(ctx context.Context, pod *corev1.Pod) error {
 	if owner == "" {
 		return nil
 	}
-	logged := false
+	var since time.Time
 	for {
 		sts, err := k.Client.AppsV1().StatefulSets(pod.Namespace).Get(ctx, owner, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
@@ -399,10 +378,16 @@ func (k *K8s) awaitSiblingsReady(ctx context.Context, pod *corev1.Pod) error {
 		if sts.Status.ReadyReplicas >= want {
 			return nil
 		}
-		if !logged {
-			k.Log.Info("waiting for all replicas to be ready before restarting a pod",
-				"statefulset", owner, "ready", sts.Status.ReadyReplicas, "replicas", want)
-			logged = true
+		if since.IsZero() {
+			since = k.Clock.Now()
+			msg := fmt.Sprintf("waiting for %d/%d replicas to be ready before restarting pod %s for a filesystem resize",
+				sts.Status.ReadyReplicas, want, pod.Name)
+			k.Log.Warn(msg, "statefulset", owner)
+			k.Recorder.Warning(events.StatefulSetRef(pod.Namespace, owner), ReasonReplicasNotReady, msg)
+		}
+		if k.NoProgressTimeout > 0 && k.Clock.Now().Sub(since) >= k.NoProgressTimeout {
+			return fmt.Errorf("statefulset %s: only %d/%d replicas ready after %s; pod %s was not restarted for its filesystem resize",
+				owner, sts.Status.ReadyReplicas, want, k.NoProgressTimeout, pod.Name)
 		}
 		if err := k.sleep(ctx); err != nil {
 			return err

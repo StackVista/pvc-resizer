@@ -88,19 +88,22 @@ func TestPhaseAnnotationRemovedWhenNotRecreated(t *testing.T) {
 	}
 }
 
-func offlineEnv(offline bool) *env {
+func offlineEnv() *env {
 	e := newEnv(objs("kafka", 1, "50Gi", "60Gi", true)...)
 	e.sim.Tick = 30 * time.Second
 	e.sim.SetMode("data-kafka-0", Offline)
-	x := e.d.Executor.(*execute.K8s)
-	x.OfflineResize = offline
-	x.NoProgressTimeout = 10 * time.Minute
+	e.d.Executor.(*execute.K8s).NoProgressTimeout = 10 * time.Minute
 	return e
 }
 
-func TestOfflineResizeWithFlag(t *testing.T) {
-	e := offlineEnv(true)
-	if err := e.run(context.Background(), plan.ModeUpgrade); err != nil {
+func runOffline(e *env, classes ...string) error {
+	return app.Resize(context.Background(), app.Config{Namespace: NS, ReleaseRevision: 7, Mode: plan.ModeUpgrade,
+		PodName: "job-1", OfflineStorageClasses: classes}, e.d)
+}
+
+func TestOfflineStorageClassResizesStopped(t *testing.T) {
+	e := offlineEnv()
+	if err := runOffline(e, "other", "gp3"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := getSTS(e.c, "kafka"); !apierrors.IsNotFound(err) {
@@ -117,21 +120,54 @@ func TestOfflineResizeWithFlag(t *testing.T) {
 	if !strings.Contains(e.out.String(), "recreated=true offline=true") {
 		t.Errorf("summary: %s", e.out)
 	}
+	for _, r := range e.rec.Reasons() {
+		if r == execute.ReasonResizeRetrying {
+			t.Error("offline class waited for a driver error")
+		}
+	}
+	deleteSTS, patchPVC := -1, -1
+	for i, a := range e.c.Actions() {
+		switch {
+		case a.GetResource().Resource == "statefulsets" && a.GetVerb() == "delete" && deleteSTS < 0:
+			deleteSTS = i
+		case a.GetResource().Resource == "persistentvolumeclaims" && a.GetVerb() == "patch" && patchPVC < 0:
+			patchPVC = i
+		}
+	}
+	if deleteSTS < 0 || patchPVC < deleteSTS {
+		t.Errorf("pvc patched (%d) before the statefulset was deleted (%d)", patchPVC, deleteSTS)
+	}
 }
 
-func TestOfflineResizeWithoutFlagFailsWithNoProgress(t *testing.T) {
-	e := offlineEnv(false)
-	err := e.run(context.Background(), plan.ModeUpgrade)
+func TestUnlistedStorageClassStaysOnline(t *testing.T) {
+	e := offlineEnv()
+	err := runOffline(e, "other")
 	var np *execute.ErrNoProgress
 	if !errors.As(err, &np) {
 		t.Fatalf("err = %v", err)
 	}
-	if np.PVC != "data-kafka-0" || !strings.Contains(err.Error(), "data-kafka-0") ||
-		!strings.Contains(err.Error(), "offlineResize") || !strings.Contains(err.Error(), DriverMsg) {
+	if np.PVC != "data-kafka-0" || !strings.Contains(err.Error(), "offlineStorageClasses") || !strings.Contains(err.Error(), DriverMsg) {
 		t.Errorf("message = %q", err)
 	}
 	if _, err := getSTS(e.c, "kafka"); err != nil {
 		t.Errorf("sts deleted: %v", err)
+	}
+}
+
+func TestOfflineRunsBeforeOnlineRecreate(t *testing.T) {
+	o := append(objs("a", 1, "50Gi", "60Gi", true), objs("kafka", 1, "50Gi", "60Gi", true)...)
+	o[2].(*corev1.PersistentVolumeClaim).Spec.StorageClassName = Ptr("fast")
+	e := newEnv(o...)
+	e.sim.Tick = 30 * time.Second
+	e.sim.SetMode("data-kafka-0", OfflineStuck)
+	e.d.Executor.(*execute.K8s).NoProgressTimeout = 5 * time.Minute
+	err := runOffline(e, "gp3")
+	var np *execute.ErrNoProgress
+	if !errors.As(err, &np) || np.PVC != "data-kafka-0" {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := getSTS(e.c, "a"); err != nil {
+		t.Errorf("online sts deleted after the offline failure: %v", err)
 	}
 }
 

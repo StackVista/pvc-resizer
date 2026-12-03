@@ -39,6 +39,8 @@ type Config struct {
 	Deadline          time.Duration
 	PodName           string
 	ConsumeTargets    bool
+	// OfflineStorageClasses lists classes whose driver only expands detached volumes.
+	OfflineStorageClasses []string
 }
 
 var (

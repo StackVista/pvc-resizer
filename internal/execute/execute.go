@@ -14,7 +14,6 @@ const (
 	Done         Outcome = "Done"
 	NeedsRestart Outcome = "NeedsRestart"
 	Unattached   Outcome = "Unattached"
-	NeedsOffline Outcome = "NeedsOffline"
 )
 
 type Executor interface {

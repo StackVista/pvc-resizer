@@ -13,10 +13,9 @@ import (
 
 // ErrNoProgress reports a PVC whose status did not change while its resize was pending.
 type ErrNoProgress struct {
-	PVC            string
-	Idle           time.Duration
-	Message        string
-	OfflineEnabled bool
+	PVC     string
+	Idle    time.Duration
+	Message string
 }
 
 func (e *ErrNoProgress) Error() string {
@@ -24,11 +23,8 @@ func (e *ErrNoProgress) Error() string {
 	if e.Message != "" {
 		msg += fmt.Sprintf(" (last driver message: %s)", e.Message)
 	}
-	msg += "; likely causes: no volume resizer is acting on the PVC, the driver cannot expand this volume"
-	if e.OfflineEnabled {
-		return msg + ", or it needs the volume detached and the offline resize did not complete"
-	}
-	return msg + ", or the driver only expands detached volumes (set offlineResize to resize with the StatefulSet stopped)"
+	return msg + "; likely causes: no volume resizer is acting on the PVC, the driver cannot expand this volume," +
+		" or the driver only expands detached volumes (list its StorageClass in offlineStorageClasses)"
 }
 
 type progress struct {
