@@ -27,7 +27,17 @@ import (
 
 var version = "dev"
 
-const deadlineMargin = 30 * time.Second
+const (
+	deadlineMargin    = 30 * time.Second
+	defaultNoProgress = 600 * time.Second
+)
+
+func envString(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -81,7 +91,10 @@ func runResize(args []string) int {
 	dryRun := fs.Bool("dry-run", envBool("DRY_RUN"), "plan only, make no changes")
 	ns := fs.String("namespace", os.Getenv("NAMESPACE"), "namespace of the release")
 	rev := fs.String("release-revision", os.Getenv("RELEASE_REVISION"), "Helm release revision")
-	scCheck := fs.Bool("storageclass-check", envBool("STORAGECLASS_CHECK"), "check allowVolumeExpansion (not implemented)")
+	scCheck := fs.Bool("storageclass-check", envBool("STORAGECLASS_CHECK"), "fail when a StorageClass does not allow volume expansion")
+	offline := fs.Bool("offline-resize", envBool("OFFLINE_RESIZE"), "resize with the StatefulSet stopped when the driver cannot expand attached volumes")
+	consume := fs.Bool("consume-targets", envBool("CONSUME_TARGETS"), "delete the target ConfigMaps when the run ends")
+	shrink := fs.String("shrink-policy", envString("SHRINK_POLICY", "fail"), "fail|template: action for a desired size below the live template")
 	kubeconfig := fs.String("kubeconfig", "", "path to kubeconfig; defaults to in-cluster, then the standard loading rules")
 	fsRestart, err := envDuration("FS_RESTART_AFTER", 120*time.Second)
 	if err != nil {
@@ -93,12 +106,23 @@ func runResize(args []string) int {
 		log.Error("invalid config", "error", err)
 		return 2
 	}
+	noProgress, err := envDuration("NO_PROGRESS_TIMEOUT", defaultNoProgress)
+	if err != nil {
+		log.Error("invalid config", "error", err)
+		return 2
+	}
 	fs.DurationVar(&fsRestart, "fs-restart-after", fsRestart, "wait for FileSystemResizePending before restarting a pod")
+	fs.DurationVar(&noProgress, "no-progress-timeout", noProgress, "fail a PVC wait whose status does not change for this long; 0 disables")
 	fs.DurationVar(&deadline, "deadline", deadline, "overall deadline; 0 for none")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
+	sp := plan.ShrinkPolicy(*shrink)
+	if sp != plan.ShrinkFail && sp != plan.ShrinkTemplate {
+		log.Error("invalid --shrink-policy", "value", *shrink)
+		return 2
+	}
 	m := plan.Mode(*mode)
 	if m != plan.ModeUpgrade && m != plan.ModeRollback {
 		log.Error("invalid --mode", "mode", *mode)
@@ -145,14 +169,17 @@ func runResize(args []string) int {
 	cfg := app.Config{
 		Namespace: *ns, ReleaseRevision: revision, Mode: m, DryRun: *dryRun,
 		StorageClassCheck: *scCheck, FSRestartAfter: fsRestart, Deadline: deadline, PodName: podName,
+		ConsumeTargets: *consume,
 	}
 	var inf *execute.ErrResizeInfeasible
+	var np *execute.ErrNoProgress
 	err = app.Resize(ctx, cfg, app.Deps{
-		Client:   client,
-		Targets:  target.ConfigMapSource{Client: client},
-		Planner:  plan.Default{},
-		Checker:  checker,
-		Executor: &execute.K8s{Client: client, Clock: clock.Real{}, FSRestartAfter: fsRestart, Recorder: rec, Log: log},
+		Client:  client,
+		Targets: target.ConfigMapSource{Client: client},
+		Planner: plan.Default{Shrink: sp},
+		Checker: checker,
+		Executor: &execute.K8s{Client: client, Clock: clock.Real{}, FSRestartAfter: fsRestart,
+			NoProgressTimeout: noProgress, OfflineResize: *offline, Recorder: rec, Log: log},
 		Recorder: rec,
 		Out:      os.Stdout,
 		Log:      log,
@@ -165,6 +192,9 @@ func runResize(args []string) int {
 		return 1
 	case errors.As(err, &inf):
 		log.Error("volume resize infeasible", "pvc", inf.PVC, "stage", inf.Stage, "error", err)
+		return 1
+	case errors.As(err, &np):
+		log.Error("no resize progress", "pvc", np.PVC, "error", err)
 		return 1
 	case errors.Is(err, app.ErrChangesPlanned):
 		log.Warn("dry run: volume changes are planned")

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/stackvista/pvc-resizer/internal/events"
@@ -36,6 +38,7 @@ type Config struct {
 	FSRestartAfter    time.Duration
 	Deadline          time.Duration
 	PodName           string
+	ConsumeTargets    bool
 }
 
 var (
@@ -98,6 +101,9 @@ func resize(ctx context.Context, cfg Config, d Deps) error {
 	if err != nil {
 		return err
 	}
+	if cfg.ConsumeTargets && !cfg.DryRun {
+		defer consume(d, cfg.Namespace, targets)
+	}
 	d.Log.Info("targets loaded", "count", len(targets), "revision", cfg.ReleaseRevision)
 
 	ls, err := live.Snapshot(ctx, d.Client, cfg.Namespace, targets)
@@ -149,13 +155,21 @@ func resize(ctx context.Context, cfg Config, d Deps) error {
 		d.Log.Info("no volume changes needed")
 		return nil
 	}
-	runID := newRunID()
-	for _, it := range p.Items {
-		if err := runItem(ctx, cfg, d, it, targets, ls, runID); err != nil {
-			return err
+	r := &runner{ctx: ctx, cfg: cfg, d: d, ls: ls, runID: newRunID()}
+	return r.run(p, targets)
+}
+
+// consume deletes the loaded target ConfigMaps. It uses a fresh context so it
+// still runs after interruption.
+func consume(d Deps, ns string, targets []target.Target) {
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+	defer cancel()
+	for _, t := range targets {
+		err := d.Client.CoreV1().ConfigMaps(ns).Delete(ctx, t.ConfigMap, metav1.DeleteOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			d.Log.Error("failed to delete target ConfigMap", "configmap", t.ConfigMap, "error", err)
 		}
 	}
-	return nil
 }
 
 func ref(ns string, f plan.Finding) corev1.ObjectReference {

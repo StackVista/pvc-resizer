@@ -13,7 +13,8 @@ Proof of concept.
 | Target loading, live snapshot, planner, pre-flight, events | implemented |
 | `resize --dry-run` | implemented; exits 1 when changes are planned |
 | `resize` executor (Lease, expand, await, pod restart, orphan delete) | implemented |
-| StorageClass expansion check | placeholder, always `Unknown` |
+| StorageClass expansion check | implemented (`allowVolumeExpansion`) |
+| Offline resize, shrink policy, consume targets, no-progress timeout | implemented |
 | `controller` | not implemented |
 
 ## Build and test
@@ -45,7 +46,11 @@ In-cluster config is used when available; otherwise the standard kubeconfig rule
 | `NAMESPACE` | `--namespace` | release namespace |
 | `RELEASE_REVISION` | `--release-revision` | only target ConfigMaps with this revision label are used |
 | `DRY_RUN` | `--dry-run` | plan only |
-| `STORAGECLASS_CHECK` | `--storageclass-check` | enable the StorageClass check (placeholder) |
+| `STORAGECLASS_CHECK` | `--storageclass-check` | fail pre-flight when a StorageClass of a PVC to expand has no `allowVolumeExpansion: true` or does not exist |
+| `NO_PROGRESS_TIMEOUT` | `--no-progress-timeout` | seconds or Go duration, default 600s; fail a PVC wait whose status (capacity, conditions, allocated resource statuses) is unchanged that long while the request is above capacity; 0 disables |
+| `OFFLINE_RESIZE` | `--offline-resize` | opt-in offline strategy, see Execution |
+| `SHRINK_POLICY` | `--shrink-policy` | `fail` (default) or `template`: with `template`, a desired size below the live template is planned like rollback (recreate the template, never patch PVCs, warning `TemplateSmallerThanPVC`) |
+| `CONSUME_TARGETS` | `--consume-targets` | delete the loaded target ConfigMaps when the run ends, success or failure |
 | `FS_RESTART_AFTER` | `--fs-restart-after` | seconds (or a Go duration) before a pod with a pending filesystem resize is restarted |
 | `POD_NAME` | | Lease holder identity; defaults to the hostname |
 | `DEADLINE` | `--deadline` | seconds (or a Go duration); 30s is reserved as margin |
@@ -54,26 +59,29 @@ In-cluster config is used when available; otherwise the standard kubeconfig rule
 
 `resize` first takes the Lease `pvc-resizer` (holder `POD_NAME`, falling back to the hostname), waits for it if another run holds it, and renews it while running. Losing the Lease cancels the run. Dry run takes it too.
 
-Per StatefulSet, in order, stopping at the first error:
+Upgrade mode runs three phases across all StatefulSets, stopping at the first error:
 
-1. Annotate the StatefulSet (`phase=Expanding`, `desired`, `run-id`); skipped if it is absent.
-2. Patch each PVC below the desired size, then wait for it: capacity reached and no pending resize condition, or a pod restart is needed, or no pod mounts it.
-3. Restart pods whose filesystem resize is still pending after `FS_RESTART_AFTER`, highest ordinal first, one at a time, each until Ready.
-4. Orphan-delete the StatefulSet when the template changed, with UID and resourceVersion preconditions.
+1. **Expand.** Per StatefulSet: annotate it (`phase=Expanding`, `desired`, `run-id`; skipped if absent) and patch every PVC below the desired size.
+2. **Settle.** Per StatefulSet: wait for each PVC (capacity reached and no pending resize condition, or a pod restart is needed, or no pod mounts it). Pods whose filesystem resize is still pending after `FS_RESTART_AFTER` are restarted, highest ordinal first, one at a time, each until Ready; before each restart the StatefulSet must have `readyReplicas == replicas`. A PVC status that does not change for `NO_PROGRESS_TIMEOUT` fails the run, naming the PVC, the last driver message and the likely causes.
+3. **Recreate.** Orphan-delete every StatefulSet whose template changed, with UID and resourceVersion preconditions. The delete is refused when the UID or the `volumeClaimTemplates` differ from the snapshot; other edits (an operator bumping the generation) are tolerated. StatefulSets that were expanded but not recreated lose their `phase`, `desired` and `run-id` annotations.
 
-Rollback mode only does step 4 and never patches PVCs.
+No StatefulSet is deleted before every online resize has settled, so a failure in phase 2 leaves all of them in place. Rollback mode only does phase 3 and never patches PVCs.
+
+**Offline strategy** (`OFFLINE_RESIZE=true`). A `ControllerResizeError` that persists for `FS_RESTART_AFTER` while a pod mounts the PVC marks its StatefulSet offline. In phase 3, after the online items, it is orphan-deleted, its pods are deleted, and the run waits until each PVC's controller resize is done (capacity reached, `FileSystemResizePending` or `NodeResizePending`); Helm then recreates it. This is downtime for that component. Without the flag the error is retried until the no-progress timeout or the deadline, and the failure suggests `offlineResize`.
+
+With `CONSUME_TARGETS` the target ConfigMaps are deleted on exit (not in dry run). The Lease is deleted on release.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | done, or nothing to do |
-| 1 | pre-flight failure, dry run with planned changes, resize failure, infeasible resize (`ControllerResizeInfeasible` or `NodeResizeInfeasible`, with the driver message), interruption by SIGTERM or deadline ("interrupted; re-run helm upgrade to resume"), Lease lost |
+| 1 | pre-flight failure (including a StorageClass without volume expansion), no resize progress, dry run with planned changes, resize failure, infeasible resize (`ControllerResizeInfeasible` or `NodeResizeInfeasible`, with the driver message), interruption by SIGTERM or deadline ("interrupted; re-run helm upgrade to resume"), Lease lost |
 | 2 | invalid configuration |
 
 ### Events
 
-Written to `events.k8s.io/v1` on exit, also when interrupted.
+Buffered and written to `events.k8s.io/v1` after each step of each phase and on exit, also when interrupted.
 
 | Reason | Type | On |
 |---|---|---|
@@ -85,7 +93,7 @@ Written to `events.k8s.io/v1` on exit, also when interrupted.
 | `VolumeResizeInfeasible` | Warning | PVC |
 | `VolumeResizePlanned`, `PreflightFailed` and planner findings | Normal / Warning | dry run and pre-flight |
 
-A one-line summary per StatefulSet goes to stdout: `statefulset/<name> expanded=<n> restarted=<n> recreated=<bool>`.
+A one-line summary per StatefulSet goes to stdout: `statefulset/<name> expanded=<n> restarted=<n> recreated=<bool> offline=<bool>`.
 
 ## Target contract
 
@@ -112,7 +120,7 @@ data:
 
 ## Planner rules
 
-- Desired size below the live StatefulSet template: failure (shrink).
+- Desired size below the live StatefulSet template: failure (shrink), unless `SHRINK_POLICY=template`.
 - Change of storage class or access modes, or a missing template: failure.
 - Desired above the template: expand PVCs below it, then recreate the StatefulSet.
 - PVC already larger than desired: warning `VolumeLargerThanDesired`, PVC untouched.
@@ -120,3 +128,7 @@ data:
 - Rollback mode never patches PVCs; it only recreates a StatefulSet whose template differs, with warning `TemplateSmallerThanPVC`.
 
 State annotations use the prefix `volume-resizer.observability.suse.com/`.
+
+## RBAC
+
+Namespaced Role: `statefulsets` get, patch, delete; `persistentvolumeclaims` get, list, patch; `pods` get, list, delete; `configmaps` list (and delete with `CONSUME_TARGETS`); `leases` get, create, update, delete; `events.k8s.io` `events` create. ClusterRole: `storageclasses` get (StorageClass check). The resizer no longer reads PersistentVolumes.

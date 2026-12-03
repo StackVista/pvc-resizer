@@ -25,6 +25,9 @@ const (
 	DriverError
 	Infeasible
 	Stuck
+	// Offline reports a controller error while a pod mounts the PVC and
+	// completes the resize once none does. Deleting such a pod removes it.
+	Offline
 )
 
 const DriverMsg = "rpc error: code = Internal desc = could not resize volume"
@@ -111,6 +114,18 @@ func (s *Sim) getPVC(a k8stesting.Action) (bool, runtime.Object, error) {
 					LastTransitionTime: metav1.NewTime(s.Clock.Now()),
 				})
 			}
+		case Offline:
+			if s.mounted(pvc.Name) {
+				if !hasCond(pvc, corev1.PersistentVolumeClaimControllerResizeError) {
+					pvc.Status.Conditions = append(pvc.Status.Conditions, corev1.PersistentVolumeClaimCondition{
+						Type: corev1.PersistentVolumeClaimControllerResizeError, Status: corev1.ConditionTrue, Message: DriverMsg,
+						LastTransitionTime: metav1.NewTime(s.Clock.Now()),
+					})
+				}
+			} else {
+				pvc.Status.Capacity[corev1.ResourceStorage] = req
+				pvc.Status.Conditions = nil
+			}
 		case DriverError, Infeasible:
 			if !hasCond(pvc, corev1.PersistentVolumeClaimControllerResizeError) {
 				pvc.Status.Conditions = append(pvc.Status.Conditions, corev1.PersistentVolumeClaimCondition{
@@ -132,6 +147,32 @@ func (s *Sim) getPVC(a k8stesting.Action) (bool, runtime.Object, error) {
 		hook(pvc.Name, n)
 	}
 	return true, pvc, nil
+}
+
+func (s *Sim) mounted(claim string) bool {
+	objs, err := s.C.Tracker().List(gvrPod, corev1.SchemeGroupVersion.WithKind("Pod"), "")
+	if err != nil {
+		return false
+	}
+	for _, p := range objs.(*corev1.PodList).Items {
+		for _, v := range p.Spec.Volumes {
+			if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == claim {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Sim) offlinePod(p *corev1.Pod) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range p.Spec.Volumes {
+		if v.PersistentVolumeClaim != nil && s.modes[v.PersistentVolumeClaim.ClaimName] == Offline {
+			return true
+		}
+	}
+	return false
 }
 
 func hasCond(p *corev1.PersistentVolumeClaim, t corev1.PersistentVolumeClaimConditionType) bool {
@@ -176,6 +217,9 @@ func (s *Sim) deletePod(a k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, err
 	}
 	old := obj.(*corev1.Pod)
+	if s.offlinePod(old) {
+		return false, nil, nil
+	}
 	if pre := d.DeleteOptions.Preconditions; pre != nil && pre.UID != nil && *pre.UID != old.UID {
 		return true, nil, apierrors.NewConflict(corev1.Resource("pods"), old.Name, fmt.Errorf("uid mismatch"))
 	}

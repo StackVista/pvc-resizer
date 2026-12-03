@@ -10,6 +10,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,8 +36,12 @@ type K8s struct {
 	Clock          clock.Clock
 	Poll           time.Duration
 	FSRestartAfter time.Duration
-	Recorder       events.Recorder
-	Log            *slog.Logger
+	// NoProgressTimeout fails a wait whose PVC status stops changing; 0 disables it.
+	NoProgressTimeout time.Duration
+	// OfflineResize lets AwaitResize report NeedsOffline for a persistent controller error.
+	OfflineResize bool
+	Recorder      events.Recorder
+	Log           *slog.Logger
 }
 
 func (k *K8s) poll() time.Duration {
@@ -160,8 +165,9 @@ func mounts(p *corev1.Pod, claim string) bool {
 	return false
 }
 
-func (k *K8s) mountingPod(ctx context.Context, ns, claim string) (*corev1.Pod, error) {
-	pods, err := k.Client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+// MountingPod returns a running or pending pod that mounts claim, or nil.
+func MountingPod(ctx context.Context, c kubernetes.Interface, ns, claim string) (*corev1.Pod, error) {
+	pods, err := c.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
@@ -173,21 +179,11 @@ func (k *K8s) mountingPod(ctx context.Context, ns, claim string) (*corev1.Pod, e
 	return nil, nil
 }
 
-func (k *K8s) pvReflects(ctx context.Context, pvc *corev1.PersistentVolumeClaim, size resource.Quantity) bool {
-	if pvc.Spec.VolumeName == "" {
-		return false
-	}
-	pv, err := k.Client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
-	if err != nil {
-		return false
-	}
-	c := storageOf(pv.Spec.Capacity)
-	return c.Cmp(size) >= 0
-}
-
 func (k *K8s) AwaitResize(ctx context.Context, pvc *corev1.PersistentVolumeClaim, size resource.Quantity) (Outcome, error) {
 	seen := map[corev1.PersistentVolumeClaimConditionType]time.Time{}
 	lastErr := ""
+	prog := &progress{clock: k.Clock}
+	var ctrlErrSince time.Time
 	defer func() {
 		if lastErr != "" && ctx.Err() != nil {
 			k.Log.Warn("stopped while the driver still rejects the resize", "pvc", pvc.Name, "message", lastErr)
@@ -216,12 +212,12 @@ func (k *K8s) AwaitResize(ctx context.Context, pvc *corev1.PersistentVolumeClaim
 		}
 
 		ltt, pending := fsPending(cur)
-		pod, err := k.mountingPod(ctx, cur.Namespace, cur.Name)
+		pod, err := MountingPod(ctx, k.Client, cur.Namespace, cur.Name)
 		if err != nil {
 			return "", err
 		}
 		switch {
-		case pod == nil && (pending || k.pvReflects(ctx, cur, size)):
+		case pod == nil && pending:
 			return Unattached, nil
 		case pod != nil && pending:
 			since := ltt.Time
@@ -238,13 +234,122 @@ func (k *K8s) AwaitResize(ctx context.Context, pvc *corev1.PersistentVolumeClaim
 				return NeedsRestart, nil
 			}
 		}
+		if t, ok := controllerErrorSince(cur); ok && k.OfflineResize && pod != nil {
+			if t.IsZero() {
+				if ctrlErrSince.IsZero() {
+					ctrlErrSince = k.Clock.Now()
+				}
+				t = ctrlErrSince
+			}
+			if k.Clock.Now().Sub(t) >= k.FSRestartAfter {
+				return NeedsOffline, nil
+			}
+		}
+		if err := k.checkProgress(prog, cur, size, lastErr); err != nil {
+			return "", err
+		}
 		if err := k.sleep(ctx); err != nil {
 			return "", err
 		}
 	}
 }
 
+// AwaitControllerResize waits until the controller-side resize is done:
+// capacity reached, or only the node-side filesystem resize is pending.
+func (k *K8s) AwaitControllerResize(ctx context.Context, pvc *corev1.PersistentVolumeClaim, size resource.Quantity) error {
+	prog := &progress{clock: k.Clock}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cur, err := k.Client.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("get pvc %s: %w", pvc.Name, err)
+		}
+		if inf, err := k.infeasible(ctx, cur); err != nil {
+			return err
+		} else if inf != nil {
+			return inf
+		}
+		if c := storageOf(cur.Status.Capacity); c.Cmp(size) >= 0 {
+			return nil
+		}
+		if _, pending := fsPending(cur); pending {
+			return nil
+		}
+		if err := k.checkProgress(prog, cur, size, ""); err != nil {
+			return err
+		}
+		if err := k.sleep(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func controllerErrorSince(pvc *corev1.PersistentVolumeClaim) (time.Time, bool) {
+	for _, c := range pvc.Status.Conditions {
+		if c.Type == corev1.PersistentVolumeClaimControllerResizeError {
+			return c.LastTransitionTime.Time, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func (k *K8s) checkProgress(p *progress, pvc *corev1.PersistentVolumeClaim, size resource.Quantity, lastErr string) error {
+	p.observe(pvc)
+	if k.NoProgressTimeout <= 0 {
+		return nil
+	}
+	if c := storageOf(pvc.Status.Capacity); c.Cmp(size) >= 0 {
+		return nil
+	}
+	if idle := p.idle(); idle >= k.NoProgressTimeout {
+		msg := ResizeErrorMessage(pvc)
+		if msg == "" {
+			msg = lastErr
+		}
+		return &ErrNoProgress{PVC: pvc.Name, Idle: idle, Message: msg, OfflineEnabled: k.OfflineResize}
+	}
+	return nil
+}
+
+// DeletePods deletes every pod that mounts one of pvcs and waits until none is
+// left. The owning StatefulSet must already be orphan-deleted, or it recreates them.
+func (k *K8s) DeletePods(ctx context.Context, pvcs []*corev1.PersistentVolumeClaim) error {
+	for {
+		left := 0
+		for _, pvc := range pvcs {
+			pod, err := MountingPod(ctx, k.Client, pvc.Namespace, pvc.Name)
+			if err != nil {
+				return err
+			}
+			if pod == nil {
+				continue
+			}
+			left++
+			if pod.DeletionTimestamp != nil {
+				continue
+			}
+			uid := pod.UID
+			err = k.Client.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+			if err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete pod %s: %w", pod.Name, err)
+			}
+			k.Log.Info("pod deleted for offline resize", "pod", pod.Name, "pvc", pvc.Name)
+		}
+		if left == 0 {
+			return nil
+		}
+		if err := k.sleep(ctx); err != nil {
+			return err
+		}
+	}
+}
+
 func (k *K8s) RestartPod(ctx context.Context, pod *corev1.Pod) error {
+	if err := k.awaitSiblingsReady(ctx, pod); err != nil {
+		return err
+	}
 	pods := k.Client.CoreV1().Pods(pod.Namespace)
 	uid := pod.UID
 	err := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
@@ -259,6 +364,45 @@ func (k *K8s) RestartPod(ctx context.Context, pod *corev1.Pod) error {
 			return k.markRestarted(ctx, np)
 		case err != nil && !apierrors.IsNotFound(err):
 			return fmt.Errorf("get pod %s: %w", pod.Name, err)
+		}
+		if err := k.sleep(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+// awaitSiblingsReady blocks until the pod's StatefulSet has all replicas Ready,
+// so a restart never takes down a second replica. Skipped without a StatefulSet.
+func (k *K8s) awaitSiblingsReady(ctx context.Context, pod *corev1.Pod) error {
+	owner := ""
+	for _, o := range pod.OwnerReferences {
+		if o.Kind == "StatefulSet" {
+			owner = o.Name
+		}
+	}
+	if owner == "" {
+		return nil
+	}
+	logged := false
+	for {
+		sts, err := k.Client.AppsV1().StatefulSets(pod.Namespace).Get(ctx, owner, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get statefulset %s: %w", owner, err)
+		}
+		want := int32(1)
+		if sts.Spec.Replicas != nil {
+			want = *sts.Spec.Replicas
+		}
+		if sts.Status.ReadyReplicas >= want {
+			return nil
+		}
+		if !logged {
+			k.Log.Info("waiting for all replicas to be ready before restarting a pod",
+				"statefulset", owner, "ready", sts.Status.ReadyReplicas, "replicas", want)
+			logged = true
 		}
 		if err := k.sleep(ctx); err != nil {
 			return err
@@ -300,34 +444,48 @@ func podRef(p *corev1.Pod) corev1.ObjectReference {
 	return corev1.ObjectReference{APIVersion: "v1", Kind: "Pod", Namespace: p.Namespace, Name: p.Name, UID: p.UID}
 }
 
-// OrphanDelete deletes sts without its pods. A different UID or spec generation
-// than the snapshot is a conflict. Status-only churn bumps resourceVersion, so
-// the delete is preconditioned on the version returned by the phase patch.
+const orphanAttempts = 3
+
+// OrphanDelete deletes sts without its pods. A different UID or different
+// volumeClaimTemplates than the snapshot is a conflict; other spec edits (an
+// operator bumping the generation) are not. The delete is preconditioned on the
+// resourceVersion returned by the phase patch, and the read-patch is retried
+// when something else writes in between.
 func (k *K8s) OrphanDelete(ctx context.Context, sts *appsv1.StatefulSet) error {
 	api := k.Client.AppsV1().StatefulSets(sts.Namespace)
-	live, err := api.Get(ctx, sts.Name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("get statefulset %s: %w", sts.Name, err)
-	}
-	if live.UID != sts.UID || live.Generation != sts.Generation {
-		return apierrors.NewConflict(appsv1.Resource("statefulsets"), sts.Name,
-			fmt.Errorf("spec changed since it was read (generation %d, now %d)", sts.Generation, live.Generation))
-	}
-	meta := &metav1.ObjectMeta{}
-	meta.SetAnnotations(map[string]string{state.KeyPhase: string(state.PhaseRecreating)})
-	body, err := json.Marshal(map[string]any{"metadata": map[string]any{
-		"resourceVersion": live.ResourceVersion, "annotations": meta.Annotations,
-	}})
-	if err != nil {
-		return err
-	}
-	patched, err := api.Patch(ctx, sts.Name, types.MergePatchType, body, metav1.PatchOptions{})
-	if err != nil {
-		return fmt.Errorf("mark statefulset %s recreating: %w", sts.Name, err)
+	var patched *appsv1.StatefulSet
+	for attempt := 1; ; attempt++ {
+		live, err := api.Get(ctx, sts.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("get statefulset %s: %w", sts.Name, err)
+		}
+		if live.UID != sts.UID {
+			return apierrors.NewConflict(appsv1.Resource("statefulsets"), sts.Name,
+				fmt.Errorf("replaced since it was read (uid %s, now %s)", sts.UID, live.UID))
+		}
+		if !apiequality.Semantic.DeepEqual(sts.Spec.VolumeClaimTemplates, live.Spec.VolumeClaimTemplates) {
+			return apierrors.NewConflict(appsv1.Resource("statefulsets"), sts.Name,
+				fmt.Errorf("volumeClaimTemplates changed since it was read"))
+		}
+		body, err := json.Marshal(map[string]any{"metadata": map[string]any{
+			"resourceVersion": live.ResourceVersion,
+			"annotations":     map[string]string{state.KeyPhase: string(state.PhaseRecreating)},
+		}})
+		if err != nil {
+			return err
+		}
+		patched, err = api.Patch(ctx, sts.Name, types.MergePatchType, body, metav1.PatchOptions{})
+		if apierrors.IsConflict(err) && attempt < orphanAttempts {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("mark statefulset %s recreating: %w", sts.Name, err)
+		}
+		break
 	}
 	policy := metav1.DeletePropagationOrphan
 	uid, rv := patched.UID, patched.ResourceVersion
-	err = api.Delete(ctx, sts.Name, metav1.DeleteOptions{
+	err := api.Delete(ctx, sts.Name, metav1.DeleteOptions{
 		PropagationPolicy: &policy,
 		Preconditions:     &metav1.Preconditions{UID: &uid, ResourceVersion: &rv},
 	})

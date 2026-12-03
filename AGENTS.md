@@ -4,7 +4,7 @@ Go tool that grows StatefulSet PVCs during a SUSE Observability `helm upgrade`. 
 
 ## Status
 
-POC. `resize` is implemented; `controller` and the StorageClass expansion check are not. See README.md for behaviour, exit codes and the planner rules.
+POC. `resize` (phased run, StorageClass check, offline strategy, shrink policy, target consumption) is implemented; `controller` is not. See README.md for behaviour, exit codes and the planner rules.
 
 The ConfigMap target contract is in README.md ("Target contract"); the chart side lives in `helm-charts-internal`.
 

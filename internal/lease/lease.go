@@ -185,7 +185,8 @@ func (h *Held) renew(ctx context.Context) error {
 	return err
 }
 
-// Release stops renewal and clears the holder if it is still ours.
+// Release stops renewal and deletes the Lease if it is still ours. If deletion
+// is forbidden it clears the holder instead.
 func (h *Held) Release() {
 	h.once.Do(func() {
 		close(h.stop)
@@ -198,7 +199,12 @@ func (h *Held) Release() {
 		if err != nil || l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != h.holder {
 			return
 		}
-		l.Spec.HolderIdentity = nil
-		_, _ = leases.Update(ctx, l, metav1.UpdateOptions{})
+		err = leases.Delete(ctx, h.opts.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &l.UID, ResourceVersion: &l.ResourceVersion},
+		})
+		if apierrors.IsForbidden(err) {
+			l.Spec.HolderIdentity = nil
+			_, _ = leases.Update(ctx, l, metav1.UpdateOptions{})
+		}
 	})
 }
