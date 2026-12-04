@@ -1,0 +1,237 @@
+name: CI
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  # renovate: datasource=github-releases depName=goreleaser/goreleaser
+  GORELEASER_VERSION: v2.20.3
+  IMAGE: quay.io/stackstate/pvc-resizer
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    name: Linter
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: go vet
+        run: go vet ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+
+  check-license:
+    name: License scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      # renovate: datasource=go depName=github.com/google/go-licenses/v2
+      GO_LICENSES_VERSION: v2.0.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: License scanning
+        run: |
+          scripts/install-go-tool.sh "github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
+          go-licenses check ./cmd/pvc-resizer --disallowed_types=forbidden,restricted --ignore=github.com/stackvista/pvc-resizer
+      - name: Generate license report
+        run: go-licenses report ./cmd/pvc-resizer --ignore=github.com/stackvista/pvc-resizer > licenses.csv
+      - name: Save license scan report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: license_scanning
+          path: licenses.csv
+
+  check-go-releaser:
+    name: Go releaser check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: ${{ env.GORELEASER_VERSION }}
+          args: check
+
+  test:
+    name: Tests
+    needs:
+      - lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run release orchestration tests
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
+      - name: Run script tests
+        run: scripts/install-go-tool-test.sh
+      - name: Run tests
+        run: go test -race -v ./...
+
+  security:
+    name: GoReleaser artifacts and image - govulncheck, Trivy secrets/vulns, Grype
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      # renovate: datasource=go depName=golang.org/x/vuln
+      GOVULNCHECK_VERSION: v1.9.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test govulncheck warning and error handling
+        run: scripts/govulncheck-inform-test.sh
+      - name: Install govulncheck
+        run: scripts/install-go-tool.sh "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+      - name: Report reachable Go vulnerabilities in the source
+        run: scripts/govulncheck-inform.sh ./...
+      - name: Test that the symbol-table guard rejects a stripped binary
+        run: scripts/assert-go-symbols-test.sh
+      - name: Build GoReleaser snapshot artifacts and images
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --snapshot --clean --skip=publish
+      - name: Verify and prepare all release artifacts
+        run: scripts/prepare-artifact-scan-rootfs.sh
+      - name: Report reachable Go vulnerabilities in each release binary
+        run: scripts/govulncheck-release-binaries.sh
+      - name: Import release artifacts for scanning
+        run: docker import artifact-scan/rootfs.tar pvc-resizer:artifact-scan
+      - name: Scan release artifacts with Trivy vulnerabilities and secrets, Grype, and VEX
+        uses: StackVista/image-pipeline/.github/actions/scan-image@79dd6718168651ffc846eed98c3c0cb646eb15a0 # v1.0.1
+        with:
+          image: pvc-resizer:artifact-scan
+          mode: inform
+          severity: CRITICAL,HIGH,MEDIUM,LOW
+          with-grype: "true"
+          upload-sarif: "false"
+      - name: Select the snapshot container image
+        id: image
+        run: |
+          name="$(jq -r '[.[] | select(.type == "Docker Image") | .name | select(endswith("-amd64"))][0]' dist/artifacts.json)"
+          test -n "${name}" && test "${name}" != null
+          echo "name=${name}" >> "${GITHUB_OUTPUT}"
+      - name: Smoke test the container image
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+        run: |
+          docker run --rm "${IMAGE_NAME}" version
+          test "$(docker inspect --format '{{.Config.User}}' "${IMAGE_NAME}")" = 65532:65532
+      - name: Scan container image with Trivy vulnerabilities and secrets, Grype, and VEX
+        uses: StackVista/image-pipeline/.github/actions/scan-image@79dd6718168651ffc846eed98c3c0cb646eb15a0 # v1.0.1
+        with:
+          image: ${{ steps.image.outputs.name }}
+          mode: gate
+          severity: CRITICAL,HIGH
+          with-grype: "true"
+          upload-sarif: "false"
+          sarif-category: container-image
+      - name: Upload security evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifact-security
+          path: |
+            artifact-scan/metadata/
+            dist/*_checksums.txt
+            reports/
+          if-no-files-found: warn
+
+  dev-image:
+    name: Dev image - build multi-arch and push to quay.io
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    needs:
+      - test
+      - security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build GoReleaser snapshot binaries
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: ${{ env.GORELEASER_VERSION }}
+          args: build --snapshot --clean
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+      - name: Log in to quay.io
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: quay.io
+          username: ${{ vars.QUAY_USER }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+      - name: Build and push multi-arch image
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          tags=("sha-${COMMIT::7}")
+          if [ "${EVENT_NAME}" = push ]; then
+            tags+=(main)
+          fi
+          scripts/build-dev-image.sh "${IMAGE}" "${tags[@]}"

@@ -1,0 +1,48 @@
+version: 2
+project_name: pvc-resizer
+release:
+  github:
+    owner: stackvista
+    name: pvc-resizer
+  name_template: '{{.Tag}}'
+before:
+  hooks:
+    - go mod download
+builds:
+- id: pvc-resizer
+  targets:
+  - linux_amd64
+  - linux_arm64
+  main: ./cmd/pvc-resizer
+  binary: pvc-resizer
+  flags:
+  - -trimpath
+  ldflags:
+  - -w -X main.version={{.Version}}
+  env:
+  - CGO_ENABLED=0
+archives:
+- id: pvc-resizer
+  ids:
+  - pvc-resizer
+  name_template: '{{ .ProjectName }}-{{ .Version }}.{{ .Os }}-{{- if eq .Arch "amd64" }}x86_64{{- else }}{{ .Arch }}{{ end }}'
+  formats:
+  - tar.gz
+dockers_v2:
+- id: pvc-resizer
+  ids:
+  - pvc-resizer
+  dockerfile: Dockerfile.goreleaser
+  images:
+  - quay.io/stackstate/pvc-resizer
+  tags:
+  - '{{ .Tag }}'
+  platforms:
+  - linux/amd64
+  - linux/arm64
+  labels:
+    org.opencontainers.image.source: https://github.com/StackVista/pvc-resizer
+    org.opencontainers.image.version: '{{ .Version }}'
+    org.opencontainers.image.revision: '{{ .FullCommit }}'
+snapshot:
+  version_template: 'sha-{{ .ShortCommit }}'

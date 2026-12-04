@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Create a release or retry an unpublished tag
+        type: choice
+        options: [release, retry]
+        default: release
+      bump:
+        description: Version increment for a new release
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Unpublished version to retry (vX.Y.Z)
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  release:
+    name: Release - tag, GitHub release binaries, and quay.io images
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pvc-resizer-release
+      cancel-in-progress: false
+      queue: max
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_OPERATION: ${{ inputs.operation }}
+      RELEASE_COMMIT: ${{ github.sha }}
+      RELEASE_BUMP: ${{ inputs.bump }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: automation
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select fixed commit and version
+        id: plan
+        working-directory: automation
+        run: python3 .github/scripts/release.py plan
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.plan.outputs.eligible == 'true'
+        with:
+          ref: ${{ steps.plan.outputs.commit }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: steps.plan.outputs.eligible == 'true'
+        with:
+          cache: false
+          go-version-file: source/go.mod
+
+      - name: Create the tag without moving an existing tag
+        if: steps.plan.outputs.eligible == 'true'
+        working-directory: source
+        env:
+          RELEASE_VERSION: ${{ steps.plan.outputs.tag }}
+          RELEASE_COMMIT: ${{ steps.plan.outputs.commit }}
+        run: python3 ../automation/.github/scripts/release.py tag
+
+      - name: Set up Docker Buildx
+        if: steps.plan.outputs.eligible == 'true'
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Log in to quay.io
+        if: steps.plan.outputs.eligible == 'true'
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: quay.io
+          username: ${{ vars.QUAY_USER }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: GoReleaser GitHub release and quay.io image publication
+        if: steps.plan.outputs.eligible == 'true'
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: ${{ steps.plan.outputs.releaser }}
+          workdir: source
+          args: release --clean --parallelism 1
+        env:
+          GORELEASER_CURRENT_TAG: ${{ steps.plan.outputs.tag }}
+          GORELEASER_PREVIOUS_TAG: ${{ steps.plan.outputs.base }}
